@@ -1,0 +1,17 @@
+version: "3.8"
+
+services:
+  qwen3-reranker:
+    build: ./app
+    container_name: qwen3-reranker
+    ports:
+      - "6001:6001"  # host:container port
+    environment:
+      - TORCH_RERANKER_MODEL_ID=Qwen/Qwen3-Reranker-4B
+      - TORCH_DEVICE=cpu
+      - RERANK_API_KEY=supersecret
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - capabilities: [gpu]
