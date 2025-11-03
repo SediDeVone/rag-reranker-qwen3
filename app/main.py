@@ -25,6 +25,29 @@ class TorchCrossEncoder:
         # Use default HF cache locations; avoid OS-specific hardcodes
         self.tokenizer = AutoTokenizer.from_pretrained(model_id)
         self.model = AutoModelForSequenceClassification.from_pretrained(model_id)
+
+        # Ensure padding is defined for batched inputs
+        if getattr(self.tokenizer, "pad_token_id", None) is None:
+            if getattr(self.tokenizer, "eos_token_id", None) is not None:
+                # Prefer EOS as pad for decoder-only models
+                self.tokenizer.pad_token = self.tokenizer.eos_token
+                self.tokenizer.pad_token_id = self.tokenizer.eos_token_id
+                self.model.config.pad_token_id = self.tokenizer.eos_token_id
+            elif getattr(self.tokenizer, "sep_token_id", None) is not None:
+                # Fallback to SEP for encoder-style models
+                self.tokenizer.pad_token = self.tokenizer.sep_token
+                self.tokenizer.pad_token_id = self.tokenizer.sep_token_id
+                self.model.config.pad_token_id = self.tokenizer.sep_token_id
+            else:
+                # Last resort: add a new [PAD] token and resize embeddings
+                self.tokenizer.add_special_tokens({"pad_token": "[PAD]"})
+                self.model.resize_token_embeddings(len(self.tokenizer))
+                # After adding, tokenizer.pad_token_id is set; mirror to model config
+                self.model.config.pad_token_id = self.tokenizer.pad_token_id
+
+        # Right-padding is typical for decoder-only models
+        self.tokenizer.padding_side = "right"
+
         self.model.eval()
         self.device = torch.device(device)
         self.model.to(self.device)
@@ -37,30 +60,70 @@ class TorchCrossEncoder:
         qs = [q for q, _ in pairs]
         ps = [p for _, p in pairs]
         max_len = getattr(self.tokenizer, "model_max_length", None)
-        with torch.no_grad():
-            enc = self.tokenizer(
-                qs, ps,
-                padding=True,
-                truncation=True,
-                max_length=max_len if (isinstance(max_len, int) and max_len < 10_000) else 1024,
-                return_tensors="pt",
-            ).to(self.device)
-            outputs = self.model(**enc)
-            logits = outputs.logits
-            # Handle (B,1) and (B,>=2) consistently; optional normalization
+
+        def _scores_from_logits(logits: "torch.Tensor"):
             if logits.dim() == 2 and logits.size(1) == 1:
-                scores = logits.squeeze(1)
+                s = logits.squeeze(1)
                 if self.return_prob:
-                    scores = torch.sigmoid(scores)
+                    s = torch.sigmoid(s)
             elif logits.dim() == 2 and logits.size(1) >= 2:
                 if self.return_prob:
                     probs = torch.softmax(logits, dim=1)
-                    scores = probs[:, self.pos_class]
+                    s = probs[:, self.pos_class]
                 else:
-                    scores = logits[:, self.pos_class]
+                    s = logits[:, self.pos_class]
             else:
-                scores = logits.view(-1)
-            return scores.detach().float().cpu().tolist()
+                s = logits.view(-1)
+            return s
+
+        with torch.no_grad():
+            # If tokenizer still has no pad token id, avoid batching to prevent padding errors
+            if getattr(self.tokenizer, "pad_token_id", None) is None:
+                scores_list = []
+                for q, p in pairs:
+                    enc = self.tokenizer(
+                        [q], [p],
+                        padding=False,
+                        truncation=True,
+                        max_length=max_len if (isinstance(max_len, int) and max_len < 10_000) else 1024,
+                        return_tensors="pt",
+                    ).to(self.device)
+                    out = self.model(**enc)
+                    s = _scores_from_logits(out.logits)
+                    scores_list.append(float(s.detach().float().cpu().view(-1)[0]))
+                return scores_list
+
+            # Normal batched path with explicit longest padding; if this still fails due to tokenizer quirks,
+            # fall back to safe unbatched scoring to guarantee progress.
+            try:
+                enc = self.tokenizer(
+                    qs, ps,
+                    padding="longest",
+                    truncation=True,
+                    max_length=max_len if (isinstance(max_len, int) and max_len < 10_000) else 1024,
+                    return_tensors="pt",
+                ).to(self.device)
+                outputs = self.model(**enc)
+                scores = _scores_from_logits(outputs.logits)
+                return scores.detach().float().cpu().tolist()
+            except Exception as e:
+                msg = str(e).lower()
+                # Fallback for any padding-related failure or unexpected tokenizer errors
+                if ("no padding token" in msg) or ("cannot handle batch sizes" in msg) or ("padding" in msg):
+                    scores_list = []
+                    for q, p in pairs:
+                        enc = self.tokenizer(
+                            [q], [p],
+                            padding=False,
+                            truncation=True,
+                            max_length=max_len if (isinstance(max_len, int) and max_len < 10_000) else 1024,
+                            return_tensors="pt",
+                        ).to(self.device)
+                        out = self.model(**enc)
+                        s = _scores_from_logits(out.logits)
+                        scores_list.append(float(s.detach().float().cpu().view(-1)[0]))
+                    return scores_list
+                raise
 
 
 # Load model at startup (Torch only)
@@ -77,10 +140,21 @@ API_KEY = settings.RERANK_API_KEY
 
 @app.get("/health")
 async def health():
+    tok = getattr(model, "tokenizer", None) if model is not None else None
     return {
         "status": "ok" if model is not None else "error",
         "model_loaded": model is not None,
         "error": model_load_error if model is None else None,
+        "model_id": getattr(settings, "TORCH_RERANKER_MODEL_ID", None),
+        "device": getattr(settings, "TORCH_DEVICE", None),
+        "tokenizer": {
+            "has_pad_token": (getattr(tok, "pad_token_id", None) is not None) if tok else None,
+            "pad_token": getattr(tok, "pad_token", None) if tok else None,
+            "pad_token_id": getattr(tok, "pad_token_id", None) if tok else None,
+            "eos_token_id": getattr(tok, "eos_token_id", None) if tok else None,
+            "sep_token_id": getattr(tok, "sep_token_id", None) if tok else None,
+            "padding_side": getattr(tok, "padding_side", None) if tok else None,
+        },
     }
 
 
