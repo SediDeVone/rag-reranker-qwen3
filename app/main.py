@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Query
 from typing import List, Any
 #  fastapi run .\app\main.py --port 6062
 
@@ -19,32 +19,48 @@ from config import settings
 
 
 class TorchCrossEncoder:
-    def __init__(self, model_id: str, device: str = "cpu"):
+    def __init__(self, model_id: str, device: str = "cpu", return_prob: bool = True, pos_class: int = 1):
         if AutoTokenizer is None or AutoModelForSequenceClassification is None or (torch is None):
             raise RuntimeError("Torch/transformers not available for fallback reranker.")
-        self.tokenizer = AutoTokenizer.from_pretrained(model_id, cache_dir='D:\.cache\huggingface')
-        self.model = AutoModelForSequenceClassification.from_pretrained(model_id, cache_dir='D:\.cache\huggingface')
+        # Use default HF cache locations; avoid OS-specific hardcodes
+        self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+        self.model = AutoModelForSequenceClassification.from_pretrained(model_id)
         self.model.eval()
         self.device = torch.device(device)
         self.model.to(self.device)
+        self.return_prob = return_prob
+        self.pos_class = pos_class
 
     def score(self, pairs: list[tuple[str, str]]):
         if torch is None:
             raise RuntimeError("Torch not available")
         qs = [q for q, _ in pairs]
         ps = [p for _, p in pairs]
+        max_len = getattr(self.tokenizer, "model_max_length", None)
         with torch.no_grad():
-            enc = self.tokenizer(qs, ps, padding=True, truncation=True, max_length=512, return_tensors="pt").to(self.device)
+            enc = self.tokenizer(
+                qs, ps,
+                padding=True,
+                truncation=True,
+                max_length=max_len if (isinstance(max_len, int) and max_len < 10_000) else 1024,
+                return_tensors="pt",
+            ).to(self.device)
             outputs = self.model(**enc)
             logits = outputs.logits
-            # If shape is (batch, 1) -> squeeze; if (batch, N) -> take last logit
+            # Handle (B,1) and (B,>=2) consistently; optional normalization
             if logits.dim() == 2 and logits.size(1) == 1:
                 scores = logits.squeeze(1)
-            elif logits.dim() == 2 and logits.size(1) > 1:
-                scores = logits[:, -1]
+                if self.return_prob:
+                    scores = torch.sigmoid(scores)
+            elif logits.dim() == 2 and logits.size(1) >= 2:
+                if self.return_prob:
+                    probs = torch.softmax(logits, dim=1)
+                    scores = probs[:, self.pos_class]
+                else:
+                    scores = logits[:, self.pos_class]
             else:
                 scores = logits.view(-1)
-            return scores.detach().cpu().tolist()
+            return scores.detach().float().cpu().tolist()
 
 
 # Load model at startup (Torch only)
@@ -69,7 +85,7 @@ async def health():
 
 
 @app.post("/rerank")
-async def rerank(req: Request):
+async def rerank(req: Request, top_k: int | None = Query(default=None, gt=0), return_indices: bool = Query(default=True)):
     # Validate API key
     if API_KEY:
         header_key = req.headers.get("X-API-Key")
@@ -121,5 +137,16 @@ async def rerank(req: Request):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Scoring failed: {e}")
 
-    ranked = sorted(zip(passages, scores), key=lambda x: x[1], reverse=True)
-    return {"results": [{"text": p, "score": s} for p, s in ranked]}
+    # Rank while preserving original indices
+    ranked = sorted(list(enumerate(passages)), key=lambda t: scores[t[0]], reverse=True)
+    if top_k is not None:
+        ranked = ranked[:top_k]
+
+    results = []
+    for idx, p in ranked:
+        item = {"text": p, "score": float(scores[idx])}
+        if return_indices:
+            item["index"] = idx
+        results.append(item)
+
+    return {"results": results}
